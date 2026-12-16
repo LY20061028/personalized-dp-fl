@@ -1,0 +1,7 @@
+--extra-index-url https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/
+torch==2.15.0+cpu
+torchvision==0.29.2+cpu
+numpy
+matplotlib
+pyarrow
+pillow
