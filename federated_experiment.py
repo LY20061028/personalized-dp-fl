@@ -22,6 +22,7 @@ import csv
 import json
 import math
 import os
+import sys
 import time
 from copy import deepcopy
 
@@ -195,9 +196,13 @@ def clip_state(delta, C):
     return {k: (v * f if v.is_floating_point() else v) for k, v in delta.items()}, f
 
 
-def add_noise(delta, sigma, C, n_clients):
-    """对平均后的更新加高斯噪声；均值敏感度为 C / n_clients"""
-    std = sigma * C / n_clients
+def add_noise(delta, sigma, C, n_clients, max_weight=None):
+    """对聚合后的更新加高斯噪声。
+    等权平均时敏感度为 C / n_clients；按样本量加权时敏感度为 C * max_weight。"""
+    if max_weight is None:
+        std = sigma * C / n_clients
+    else:
+        std = sigma * C * max_weight
     out = {}
     for k, v in delta.items():
         if v.is_floating_point() and v.numel() > 0:
@@ -349,6 +354,11 @@ def run_experiment(name, args, data, device,
     curve, comm_ratio_rounds = [], []
 
     C = args.clip_norm
+    # 各客户端本地样本数权重（FedAvg 标准做法：按样本量加权，而非等权）
+    weights = np.array([len(tr_idx[cid]) for cid in range(n_clients)], dtype=np.float64)
+    weights = weights / weights.sum()
+    log("  [%s] 客户端样本权重: %s" % (name, ["%.3f" % w for w in weights]))
+
     for r in range(args.rounds):
         t0 = time.time()
         deltas, nnz_sum, numel_sum = [], 0, 0
@@ -370,14 +380,15 @@ def run_experiment(name, args, data, device,
                 numel_sum += send
             deltas.append(delta)
 
+        # 聚合：按各客户端本地样本数加权（FedAvg 标准做法，而非等权平均）
         agg = {}
         for k, v in global_state.items():
             if v.is_floating_point():
-                agg[k] = torch.stack([d[k] for d in deltas]).mean(0)
+                agg[k] = sum(d[k] * float(w) for d, w in zip(deltas, weights))
             else:
                 agg[k] = v
         if dp_sigma is not None:
-            agg = add_noise(agg, dp_sigma, C, n_clients)
+            agg = add_noise(agg, dp_sigma, C, n_clients, float(weights.max()))
         global_state = merge_state(global_state, agg)
 
         acc = evaluate(model_with(model, global_state), test_loader, device)
@@ -445,9 +456,28 @@ def main():
     ap.add_argument("--rounds", type=int, default=0)
     ap.add_argument("--configs", default="fedavg,tp,dp,ours",
                     help="要跑哪几组，逗号分隔：fedavg,tp,dp,ours")
+    ap.add_argument("--log-file", default="",
+                    help="同时把运行日志写入该文件（UTF-8），避免 shell 重定向造成乱码")
+    ap.add_argument("--dp-sigma", type=float, default=1.0,
+                    help="DP 噪声乘子 sigma，默认 1.0")
     ap.add_argument("--train-subset", type=int, default=0)
     ap.add_argument("--test-subset", type=int, default=0)
     args = ap.parse_args()
+
+    if args.log_file:
+        class _Tee:
+            def __init__(self, path):
+                self.f = open(path, "w", encoding="utf-8", buffering=1)
+
+            def write(self, s):
+                sys.__stdout__.write(s)
+                self.f.write(s)
+
+            def flush(self):
+                sys.__stdout__.flush()
+                self.f.flush()
+
+        sys.stdout = _Tee(args.log_file)
 
     if args.mode == "quick":
         args.rounds = args.rounds or 5
@@ -500,13 +530,14 @@ def main():
         results.append(run_experiment("分层Top-k(0.5)", args, data, device, compress_ratio=0.5))
 
     if "dp" in picked:
-        print("\n== 实验 3: 客户端级 DP-SGD（sigma=1.0）==")
-        results.append(run_experiment("DP-FedAvg(σ=1.0)", args, data, device, dp_sigma=1.0))
+        print("\n== 实验 3: 客户端级 DP-SGD（sigma=%.3g）==" % args.dp_sigma)
+        results.append(run_experiment("DP-FedAvg(σ=%.3g)" % args.dp_sigma, args, data, device,
+                                      dp_sigma=args.dp_sigma))
 
     if "ours" in picked:
         print("\n== 实验 4: 本方案 DP + 分层压缩 + 个性化微调 ==")
         results.append(run_experiment("本方案", args, data, device,
-                                      dp_sigma=1.0, compress_ratio=0.5, personalize=True))
+                                      dp_sigma=args.dp_sigma, compress_ratio=0.5, personalize=True))
 
     # ---------------- 结果落盘
     csv_path = os.path.join(args.out, "summary.csv")
